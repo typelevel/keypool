@@ -372,7 +372,7 @@ class KeyPoolSpec extends CatsEffectSuite {
           .build
           .use { pool =>
             for {
-              duringUse <- pool.take(()).use(_ => IO.sleep(6.seconds) >> destroyed.get)
+              duringUse <- pool.take(()).use(_ => IO.sleep(6500.millis) >> destroyed.get)
               afterUse <- destroyed.get
               state <- pool.state
               fresh <- pool.take(()).use(m => IO.pure(!m.isReused))
@@ -390,8 +390,11 @@ class KeyPoolSpec extends CatsEffectSuite {
         .withIdleTimeAllowedInPool(Duration.Inf)
         .build
         .use { pool =>
-          pool.take(()).use_ >> IO.sleep(1.day) >>
-            pool.take(()).use(m => IO(assert(m.isReused)))
+          for {
+            _ <- pool.take(()).use_
+            _ <- IO.sleep(1.day)
+            _ <- pool.take(()).use(m => IO(assert(m.isReused)))
+          } yield ()
         }
     }
   }
@@ -417,6 +420,106 @@ class KeyPoolSpec extends CatsEffectSuite {
       } yield {
         assertEquals(result, (true, 3))
         assertEquals(total, 4)
+      }
+    }
+  }
+
+  test("Reaper removes resources at their maximum lifetime") {
+    TestControl.executeEmbed {
+      List(Duration.Inf, 1.day).traverse_ { idleTime =>
+        for {
+          destroyed <- IO.ref(0)
+          _ <- KeyPool
+            .Builder((_: Unit) => Resource.make(IO.unit)(_ => destroyed.update(_ + 1)))
+            .withIdleTimeAllowedInPool(idleTime)
+            .withMaxLifetime(5.seconds)
+            .withDurationBetweenEvictionRuns(1.second)
+            .build
+            .use { pool =>
+              for {
+                _ <- pool.take(()).use_
+                _ <- IO.sleep(4500.millis)
+                beforeExpiry <- pool.state
+                beforeDestroyed <- destroyed.get
+                _ <- IO.sleep(1.second)
+                afterExpiry <- pool.state
+                afterDestroyed <- destroyed.get
+              } yield {
+                assertEquals(beforeExpiry, (1, Map(() -> 1)))
+                assertEquals(beforeDestroyed, 0)
+                assertEquals(afterExpiry, (0, Map.empty[Unit, Int]))
+                assertEquals(afterDestroyed, 1)
+              }
+            }
+          total <- destroyed.get
+        } yield assertEquals(total, 1)
+      }
+    }
+  }
+
+  test("Reaper finds expired resources behind younger resources") {
+    TestControl.executeEmbed {
+      for {
+        created <- IO.ref(0)
+        destroyed <- IO.ref(List.empty[Int])
+        result <- KeyPool
+          .Builder((_: Unit) =>
+            Resource.make(created.modify(i => (i + 1, i + 1)))(id => destroyed.update(_ :+ id))
+          )
+          .withIdleTimeAllowedInPool(Duration.Inf)
+          .withMaxLifetime(5.seconds)
+          .withDurationBetweenEvictionRuns(1.second)
+          .build
+          .use { pool =>
+            for {
+              older <- pool.take(()).allocated
+              _ <- IO.sleep(2.seconds)
+              younger <- pool.take(()).replicateA(2).allocated
+              _ <- older._2
+              _ <- younger._2
+              _ <- IO.sleep(4500.millis)
+              state <- pool.state
+              ids <- destroyed.get
+              reused <- pool.take(()).replicateA(2).use { resources =>
+                IO.pure(resources.forall(r => r.isReused && r.value != older._1.value))
+              }
+            } yield (state, ids, reused)
+          }
+        allDestroyed <- destroyed.get
+      } yield {
+        assertEquals(result, ((2, Map(() -> 2)), List(1), true))
+        assertEquals(allDestroyed.sorted, List(1, 2, 3))
+      }
+    }
+  }
+
+  test("Disabling the reaper keeps lifetime expiry on checkout") {
+    TestControl.executeEmbed {
+      List(Duration.Inf, (-1).second).traverse_ { interval =>
+        for {
+          destroyed <- IO.ref(0)
+          _ <- KeyPool
+            .Builder((_: Unit) => Resource.make(IO.unit)(_ => destroyed.update(_ + 1)))
+            .withIdleTimeAllowedInPool(Duration.Inf)
+            .withMaxLifetime(5.seconds)
+            .withDurationBetweenEvictionRuns(interval)
+            .build
+            .use { pool =>
+              for {
+                _ <- pool.take(()).use_
+                _ <- IO.sleep(6.seconds)
+                state <- pool.state
+                beforeDestroyed <- destroyed.get
+                fresh <- pool.take(()).use(m => IO.pure(!m.isReused))
+                afterDestroyed <- destroyed.get
+              } yield {
+                assertEquals(state, (1, Map(() -> 1)))
+                assertEquals(beforeDestroyed, 0)
+                assert(fresh)
+                assertEquals(afterDestroyed, 1)
+              }
+            }
+        } yield ()
       }
     }
   }

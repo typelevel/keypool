@@ -165,7 +165,8 @@ object KeyPool {
    * switches to PoolClosed.
    */
   private[keypool] def reap[F[_], A, B](
-      idleTimeAllowedInPoolNanos: FiniteDuration,
+      idleTimeAllowedInPool: Duration,
+      maxLifetime: Duration,
       durationBetweenEvictionRuns: FiniteDuration,
       kpVar: Ref[F, PoolMap[A, PooledResource[F, B]]],
       metrics: Metrics[F],
@@ -178,9 +179,14 @@ object KeyPool {
         idleCount: Int,
         m: Map[A, PoolList[PooledResource[F, B]]]
     ): (PoolMap[A, PooledResource[F, B]], List[(A, PooledResource[F, B])]) = {
-      val isNotStale: FiniteDuration => Boolean =
-        time =>
-          time + idleTimeAllowedInPoolNanos >= now // Time value is alright inside the KeyPool in nanos.
+      val isNotStale: ((FiniteDuration, PooledResource[F, B])) => Boolean = {
+        case (time, resource) =>
+          val idleExpired = idleTimeAllowedInPool match {
+            case finite: FiniteDuration => now - time > 0.seconds.max(finite)
+            case _ => false
+          }
+          !idleExpired && !lifetimeExpired(now, resource.createdAt, maxLifetime)
+      }
 
       // Probably a more idiomatic way to do this in scala
       // ([(key, PoolList resource)] -> [(key, PoolList resource)]) ->
@@ -198,9 +204,8 @@ object KeyPool {
         l match {
           case Nil => (toKeep(List.empty).toMap, toDestroy(List.empty))
           case (key, pList) :: rest =>
-            // Can use span since we know everything will be ordered as the time is
-            // when it is placed back into the pool.
-            val (notStale, stale) = pList.toList.span(r => isNotStale(r._1))
+            // Creation order can differ from return order, so inspect every idle resource.
+            val (notStale, stale) = pList.toList.partition(isNotStale)
             val toDestroy_ : List[(A, PooledResource[F, B])] => List[
               (A, PooledResource[F, B])
             ] = l => toDestroy(stale.map(t => key -> t._2) ++ l)
@@ -215,7 +220,6 @@ object KeyPool {
             findStale_(toKeep_, toDestroy_, rest)
         }
       }
-      // May be able to use Span eventually
       val (toKeep, toDestroy) = findStale_(identity, identity, m.toList)
       val idleCount_ = idleCount - toDestroy.length
       (PoolMap.open(idleCount_, toKeep), toDestroy)
@@ -235,13 +239,20 @@ object KeyPool {
               val (m_, toDestroy) = findStale(now, idleCount, m)
               (
                 m_,
-                // In this context, we're closing the resource due to it not being used for a while - hence a Succeeded exit case.
+                // Eviction releases idle resources with a successful exit case.
                 toDestroy
-                  .traverse_(r =>
-                    metrics.idleDec >>
-                      metrics.resourceDestroyed(Metrics.DestructionReason.IdleTimeout) >>
-                      r._2.destroy(ExitCase.Succeeded)
-                  )
+                  .traverse_ { case (_, resource) =>
+                    val reason =
+                      if (lifetimeExpired(now, resource.createdAt, maxLifetime))
+                        Metrics.DestructionReason.NotReusable
+                      else Metrics.DestructionReason.IdleTimeout
+
+                    for {
+                      _ <- metrics.idleDec
+                      _ <- metrics.resourceDestroyed(reason)
+                      _ <- resource.destroy(ExitCase.Succeeded)
+                    } yield ()
+                  }
                   .attempt
                   .flatMap {
                     case Left(t) => onReaperException(t)
@@ -364,13 +375,20 @@ object KeyPool {
 
     def acquire(poll: Poll[F]): F[(Boolean, PooledResource[F, B])] =
       kp.kpVar.modify(go).flatMap {
-        case Some(r) =>
-          kp.kpMetrics.idleDec >> Clock[F].monotonic.flatMap { now =>
-            if (lifetimeExpired(now, r.createdAt, kp.kpMaxLifetime))
-              (kp.kpMetrics.resourceDestroyed(Metrics.DestructionReason.NotReusable) >>
-                r.destroy(ExitCase.Succeeded)).attempt.void >> acquire(poll)
-            else (true, r).pure[F]
-          }
+        case Some(resource) =>
+          for {
+            _ <- kp.kpMetrics.idleDec
+            now <- Clock[F].monotonic
+            result <-
+              if (lifetimeExpired(now, resource.createdAt, kp.kpMaxLifetime)) {
+                val discard = for {
+                  _ <- kp.kpMetrics.resourceDestroyed(Metrics.DestructionReason.NotReusable)
+                  _ <- resource.destroy(ExitCase.Succeeded)
+                } yield ()
+
+                discard.attempt.void >> acquire(poll)
+              } else (true, resource).pure[F]
+          } yield result
         case None => poll(allocateNew).map((false, _))
       }
 
@@ -487,8 +505,8 @@ object KeyPool {
 
     /**
      * Set the maximum age of a resource, measured from completion of its creation. Expired
-     * resources are discarded when taken from the pool. Resources already in use are allowed to
-     * finish. If not configured, resources have no maximum lifetime.
+     * resources are discarded when taken from the pool or during a reaper eviction run. Resources
+     * already in use are allowed to finish. If not configured, resources have no maximum lifetime.
      *
      * @param duration
      *   maximum resource age, or `Duration.Inf` for no limit. Non-positive durations disable reuse.
@@ -577,11 +595,18 @@ object KeyPool {
           )
         )((kpVar, exit) => KeyPool.destroy(kpVar, exit, kpMetrics))
         kpMaxTotalSem <- Resource.eval(RequestSemaphore[F](fairness, kpMaxTotal))
-        _ <- (idleTimeAllowedInPool, durationBetweenEvictionRuns) match {
-          case (fdI: FiniteDuration, fdE: FiniteDuration) if fdE >= 0.seconds =>
-            val idleNanos = 0.seconds.max(fdI)
+        _ <- durationBetweenEvictionRuns match {
+          case fdE: FiniteDuration
+              if fdE >= 0.seconds && (idleTimeAllowedInPool.isFinite || maxLifetime.isFinite) =>
             keepRunning(
-              KeyPool.reap(idleNanos, fdE, kpVar, kpMetrics, onReaperException)
+              KeyPool.reap(
+                idleTimeAllowedInPool,
+                maxLifetime,
+                fdE,
+                kpVar,
+                kpMetrics,
+                onReaperException
+              )
             ).background.void
           case _ =>
             Applicative[Resource[F, *]].unit

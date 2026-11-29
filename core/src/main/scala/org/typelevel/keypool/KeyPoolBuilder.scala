@@ -100,7 +100,14 @@ final class KeyPoolBuilder[F[_]: Temporal, A, B] private (
           val nanos = 0.seconds.max(fd)
           val durationBetweenEvictionRuns = 5.seconds // the previous default
           keepRunning(
-            KeyPool.reap(nanos, durationBetweenEvictionRuns, kpVar, kpMetrics, onReaperException)
+            KeyPool.reap(
+              nanos,
+              Duration.Inf,
+              durationBetweenEvictionRuns,
+              kpVar,
+              kpMetrics,
+              onReaperException
+            )
           ).background.void
         case _ =>
           Applicative[Resource[F, *]].unit
