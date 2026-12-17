@@ -97,7 +97,7 @@ val catsEffectV = "3.7.1"
 val otel4sV = "1.2.0"
 val otel4sSdkV = "0.19.5"
 
-val munitV = "1.3.6"
+val munitV = "1.3.7"
 val munitCatsEffectV = "2.2.1"
 
 val kindProjectorV = "0.13.4"
