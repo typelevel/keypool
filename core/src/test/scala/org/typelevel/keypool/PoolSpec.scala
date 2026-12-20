@@ -333,6 +333,28 @@ class PoolSpec extends CatsEffectSuite {
       .replicateA_(100) // repeat to increase the chance of hitting the race condition
   }
 
+  test("Non-positive maximum lifetime disables reuse") {
+    TestControl.executeEmbed {
+      List(Duration.Zero, (-1).second).traverse_ { lifetime =>
+        Pool
+          .Builder(Resource.unit[IO])
+          .withMaxLifetime(lifetime)
+          .withDurationBetweenEvictionRuns(Duration.Inf)
+          .build
+          .use { pool =>
+            for {
+              _ <- pool.take.use_
+              idle <- pool.state
+              reused <- pool.take.use(m => IO.pure(m.isReused))
+            } yield {
+              assertEquals(idle.total, 0)
+              assert(!reused)
+            }
+          }
+      }
+    }
+  }
+
   private def reqAction(
       pool: Pool[IO, Ref[IO, Int]],
       ref: Ref[IO, List[Int]],

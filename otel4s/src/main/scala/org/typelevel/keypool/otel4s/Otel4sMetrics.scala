@@ -292,6 +292,7 @@ object Otel4sMetrics {
       private def reasonName(reason: Metrics.DestructionReason): String =
         reason match {
           case Metrics.DestructionReason.IdleTimeout => "idle_timeout"
+          case Metrics.DestructionReason.LifetimeExpired => "lifetime_expired"
           case Metrics.DestructionReason.MaxIdle => "max_idle"
           case Metrics.DestructionReason.MaxPerKey => "max_per_key"
           case Metrics.DestructionReason.NotReusable => "not_reusable"

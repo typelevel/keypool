@@ -5,3 +5,5 @@ This file summarizes **notable** changes for each release, but does not describe
 ----
 
 ## <a name="Unreleased"></a>Unreleased Changes
+
+- Maximum lifetime expiry emits `Metrics.DestructionReason.LifetimeExpired`. Custom metrics implementations that match on `DestructionReason` should handle the new case.
