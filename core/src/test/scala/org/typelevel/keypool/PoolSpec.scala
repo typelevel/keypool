@@ -342,7 +342,14 @@ class PoolSpec extends CatsEffectSuite {
           .withDurationBetweenEvictionRuns(Duration.Inf)
           .build
           .use { pool =>
-            pool.take.use_ >> pool.take.use(m => IO(assert(!m.isReused)))
+            for {
+              _ <- pool.take.use_
+              idle <- pool.state
+              reused <- pool.take.use(m => IO.pure(m.isReused))
+            } yield {
+              assertEquals(idle.total, 0)
+              assert(!reused)
+            }
           }
       }
     }

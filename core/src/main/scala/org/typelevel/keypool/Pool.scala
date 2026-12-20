@@ -160,8 +160,10 @@ object Pool {
 
     /**
      * Set the maximum age of a resource, measured from completion of its creation. Expired
-     * resources are discarded when taken from the pool or during a reaper eviction run. Resources
+     * resources are discarded on checkout, on return, or during a reaper eviction run. Resources
      * already in use are allowed to finish. If not configured, resources have no maximum lifetime.
+     * Checkout normally hands expired resources to a background worker. When the cleanup queue is
+     * full, checkout closes the resource inline. Pool shutdown waits for queued closes.
      *
      * @param duration
      *   maximum resource age, or `Duration.Inf` for no limit. Non-positive durations disable reuse.

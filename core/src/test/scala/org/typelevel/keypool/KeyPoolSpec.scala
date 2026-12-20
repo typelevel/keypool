@@ -353,10 +353,13 @@ class KeyPoolSpec extends CatsEffectSuite {
               reused <- pool.take(()).use(m => IO.pure(m.isReused))
               _ <- IO.sleep(1.second)
               fresh <- pool.take(()).use(m => IO.pure(!m.isReused))
-              count <- destroyed.get
-            } yield (reused, fresh, count)
+            } yield (reused, fresh)
           }
-      } yield assertEquals(result, (true, true, 1))
+        count <- destroyed.get
+      } yield {
+        assertEquals(result, (true, true))
+        assertEquals(count, 2)
+      }
     }
   }
 
@@ -376,10 +379,38 @@ class KeyPoolSpec extends CatsEffectSuite {
               afterUse <- destroyed.get
               state <- pool.state
               fresh <- pool.take(()).use(m => IO.pure(!m.isReused))
-              afterCheckout <- destroyed.get
-            } yield (duringUse, afterUse, state, fresh, afterCheckout)
+            } yield {
+              assertEquals(duringUse, 0)
+              assertEquals(afterUse, 1)
+              assertEquals(state, (0, Map.empty[Unit, Int]))
+              assert(fresh)
+            }
           }
-      } yield assertEquals(result, (0, 0, (1, Map(() -> 1)), true, 1))
+      } yield result
+    }
+  }
+
+  test("An expired return leaves idle capacity for a younger resource") {
+    TestControl.executeEmbed {
+      KeyPool
+        .Builder((_: Unit) => Resource.unit[IO])
+        .withMaxLifetime(5.seconds)
+        .withDurationBetweenEvictionRuns(Duration.Inf)
+        .withMaxIdle(1)
+        .build
+        .use { pool =>
+          for {
+            releaseYounger <- pool.take(()).use { _ =>
+              for {
+                _ <- IO.sleep(4.seconds)
+                younger <- pool.take(()).allocated
+                _ <- IO.sleep(1.second)
+              } yield younger._2
+            }
+            _ <- releaseYounger
+            reused <- pool.take(()).use(m => IO.pure(m.isReused))
+          } yield assert(reused)
+        }
     }
   }
 
@@ -413,13 +444,61 @@ class KeyPoolSpec extends CatsEffectSuite {
               _ <- pool.take(()).replicateA(3).use_
               _ <- IO.sleep(5.seconds)
               fresh <- pool.take(()).use(m => IO.pure(!m.isReused))
-              count <- destroyed.get
-            } yield (fresh, count)
+            } yield fresh
           }
         total <- destroyed.get
       } yield {
-        assertEquals(result, (true, 3))
+        assert(result)
         assertEquals(total, 4)
+      }
+    }
+  }
+
+  test("Checkout queues expired resources, closes overflow inline, and drains on shutdown") {
+    TestControl.executeEmbed {
+      for {
+        created <- IO.ref(0)
+        finalized <- IO.ref(List.empty[Int])
+        closingExpired <- IO.deferred[Unit]
+        allowClose <- IO.deferred[Unit]
+        closingReplacement <- IO.deferred[Unit]
+        poolClosed <- IO.deferred[Unit]
+        runPool = KeyPool
+          .Builder((_: Unit) =>
+            Resource.make(created.updateAndGet(_ + 1)) { id =>
+              val close = id match {
+                case 1 => closingExpired.complete(()) >> allowClose.get
+                case 4 => closingReplacement.complete(()).void
+                case _ => IO.unit
+              }
+              close >> finalized.update(id :: _)
+            }
+          )
+          .withMaxLifetime(5.seconds)
+          .withDurationBetweenEvictionRuns(Duration.Inf)
+          .withMaxIdle(1)
+          .withMaxTotal(1)
+          .build
+          .use { pool =>
+            for {
+              _ <- pool.take(()).use_
+              _ <- List(2, 3, 4).traverse_ { expected =>
+                IO.sleep(5.seconds) >> pool.take(()).use(m => IO(assertEquals(m.value, expected)))
+              }
+              closedInline <- finalized.get
+            } yield assertEquals(closedInline, List(3))
+          } >> poolClosed.complete(()).void
+        fiber <- runPool.start
+        _ <- closingExpired.get
+        _ <- closingReplacement.get
+        _ <- IO.sleep(1.second)
+        beforeClose <- poolClosed.tryGet
+        _ <- allowClose.complete(())
+        _ <- fiber.joinWithNever
+        ids <- finalized.get
+      } yield {
+        assertEquals(beforeClose, None)
+        assertEquals(ids.sorted, List(1, 2, 3, 4))
       }
     }
   }
@@ -511,14 +590,14 @@ class KeyPoolSpec extends CatsEffectSuite {
                 state <- pool.state
                 beforeDestroyed <- destroyed.get
                 fresh <- pool.take(()).use(m => IO.pure(!m.isReused))
-                afterDestroyed <- destroyed.get
               } yield {
                 assertEquals(state, (1, Map(() -> 1)))
                 assertEquals(beforeDestroyed, 0)
                 assert(fresh)
-                assertEquals(afterDestroyed, 1)
               }
             }
+          afterShutdown <- destroyed.get
+          _ <- IO(assertEquals(afterShutdown, 2))
         } yield ()
       }
     }

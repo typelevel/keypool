@@ -24,6 +24,7 @@ package org.typelevel.keypool
 import cats._
 import cats.effect.kernel._
 import cats.effect.kernel.syntax.spawn._
+import cats.effect.std.{Queue, Semaphore}
 import cats.syntax.all._
 import scala.concurrent.duration._
 import org.typelevel.keypool.internal._
@@ -72,17 +73,13 @@ object KeyPool {
       value: B,
       destroy: ExitCase => F[Unit],
       createdAt: FiniteDuration
-  )
-
-  private def lifetimeExpired(
-      now: FiniteDuration,
-      createdAt: FiniteDuration,
-      lifetime: Duration
-  ): Boolean =
-    lifetime match {
-      case finite: FiniteDuration => now - createdAt >= finite
-      case _ => false
-    }
+  ) {
+    def lifetimeExpired(now: FiniteDuration, lifetime: Duration): Boolean =
+      lifetime match {
+        case finite: FiniteDuration => now - createdAt >= finite
+        case _ => false
+      }
+  }
 
   private[keypool] final class KeyPoolConcrete[F[_]: Temporal, A, B] private[keypool] (
       private[keypool] val kpRes: A => Resource[F, B],
@@ -93,7 +90,8 @@ object KeyPool {
       private[keypool] val kpMaxTotalSem: RequestSemaphore[F],
       private[keypool] val kpVar: Ref[F, PoolMap[A, PooledResource[F, B]]],
       private[keypool] val kpMetrics: Metrics[F],
-      private[keypool] val kpMaxLifetime: Duration
+      private[keypool] val kpMaxLifetime: Duration,
+      private[keypool] val kpSubmitCleanup: F[Unit] => F[Unit]
   ) extends KeyPool[F, A, B] {
 
     def take(k: A): Resource[F, Managed[F, B]] =
@@ -135,6 +133,31 @@ object KeyPool {
   }
 
   // Internal Helpers
+
+  private def checkoutCleanup[F[_]: Temporal](capacity: Int): Resource[F, F[Unit] => F[Unit]] =
+    for {
+      queue <- Resource.eval(Queue.bounded[F, Option[F[Unit]]](capacity))
+      lock <- Resource.eval(Semaphore[F](1))
+      closed <- Resource.eval(Ref[F].of(false))
+      _ <- {
+        def run: F[Unit] = queue.take.flatMap {
+          case Some(cleanup) => cleanup.attempt.void >> run
+          case None => Temporal[F].unit
+        }
+
+        Resource.make(Temporal[F].start(Temporal[F].uncancelable(_ => run))) { worker =>
+          // Serialize shutdown with submissions so the stop marker follows every accepted job.
+          lock.permit.surround(closed.set(true)) >> queue.offer(None) >> worker.join.void
+        }
+      }
+    } yield { (cleanup: F[Unit]) =>
+      lock.permit
+        .surround(
+          closed.get
+            .flatMap(isClosed => if (isClosed) false.pure[F] else queue.tryOffer(Some(cleanup)))
+        )
+        .flatMap(accepted => if (accepted) Temporal[F].unit else cleanup.attempt.void)
+    }
 
   /**
    * Make a 'KeyPool' inactive and destroy all idle resources.
@@ -185,7 +208,7 @@ object KeyPool {
             case finite: FiniteDuration => now - time > 0.seconds.max(finite)
             case _ => false
           }
-          !idleExpired && !lifetimeExpired(now, resource.createdAt, maxLifetime)
+          !idleExpired && !resource.lifetimeExpired(now, maxLifetime)
       }
 
       // Probably a more idiomatic way to do this in scala
@@ -243,8 +266,8 @@ object KeyPool {
                 toDestroy
                   .traverse_ { case (_, resource) =>
                     val reason =
-                      if (lifetimeExpired(now, resource.createdAt, maxLifetime))
-                        Metrics.DestructionReason.NotReusable
+                      if (resource.lifetimeExpired(now, maxLifetime))
+                        Metrics.DestructionReason.LifetimeExpired
                       else Metrics.DestructionReason.IdleTimeout
 
                     for {
@@ -318,7 +341,9 @@ object KeyPool {
       pc match {
         case p @ PoolClosed() => (p, destroyFor(Metrics.DestructionReason.PoolClosed))
         case p @ PoolOpen(idleCount, m) =>
-          if (kp.kpMaxIdle == 0 || idleCount >= kp.kpMaxIdle)
+          if (r.lifetimeExpired(now, kp.kpMaxLifetime))
+            (p, destroyFor(Metrics.DestructionReason.LifetimeExpired))
+          else if (kp.kpMaxIdle == 0 || idleCount >= kp.kpMaxIdle)
             (p, destroyFor(Metrics.DestructionReason.MaxIdle))
           else
             m.get(k) match {
@@ -377,17 +402,19 @@ object KeyPool {
       kp.kpVar.modify(go).flatMap {
         case Some(resource) =>
           for {
-            _ <- kp.kpMetrics.idleDec
             now <- Clock[F].monotonic
             result <-
-              if (lifetimeExpired(now, resource.createdAt, kp.kpMaxLifetime)) {
-                val discard = for {
-                  _ <- kp.kpMetrics.resourceDestroyed(Metrics.DestructionReason.NotReusable)
-                  _ <- resource.destroy(ExitCase.Succeeded)
-                } yield ()
+              if (resource.lifetimeExpired(now, kp.kpMaxLifetime)) {
+                val discard =
+                  Temporal[F].guarantee(
+                    kp.kpMetrics.resourceDestroyed(Metrics.DestructionReason.LifetimeExpired),
+                    resource.destroy(ExitCase.Succeeded)
+                  )
 
-                discard.attempt.void >> acquire(poll)
-              } else (true, resource).pure[F]
+                Temporal[F].guarantee(kp.kpMetrics.idleDec, kp.kpSubmitCleanup(discard)) >> acquire(
+                  poll
+                )
+              } else kp.kpMetrics.idleDec.as((true, resource))
           } yield result
         case None => poll(allocateNew).map((false, _))
       }
@@ -505,8 +532,10 @@ object KeyPool {
 
     /**
      * Set the maximum age of a resource, measured from completion of its creation. Expired
-     * resources are discarded when taken from the pool or during a reaper eviction run. Resources
+     * resources are discarded on checkout, on return, or during a reaper eviction run. Resources
      * already in use are allowed to finish. If not configured, resources have no maximum lifetime.
+     * Checkout normally hands expired resources to a background worker. When the cleanup queue is
+     * full, checkout closes the resource inline. Pool shutdown waits for queued closes.
      *
      * @param duration
      *   maximum resource age, or `Duration.Inf` for no limit. Non-positive durations disable reuse.
@@ -589,6 +618,9 @@ object KeyPool {
         fa.onError { case e => onReaperException(e) }.attempt >> keepRunning(fa)
       for {
         kpMetrics <- Resource.eval(metricsProvider.get)
+        submitCleanup <-
+          if (maxLifetime.isFinite && kpMaxIdle > 0) checkoutCleanup[F](kpMaxIdle)
+          else Resource.pure[F, F[Unit] => F[Unit]](_.attempt.void)
         kpVar <- Resource.makeCase(
           Ref[F].of[PoolMap[A, PooledResource[F, B]]](
             PoolMap.open(0, Map.empty[A, PoolList[PooledResource[F, B]]])
@@ -620,7 +652,8 @@ object KeyPool {
         kpMaxTotalSem,
         kpVar,
         kpMetrics,
-        maxLifetime
+        maxLifetime,
+        submitCleanup
       )
     }
 

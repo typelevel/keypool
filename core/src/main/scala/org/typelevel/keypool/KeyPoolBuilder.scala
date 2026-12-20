@@ -121,7 +121,8 @@ final class KeyPoolBuilder[F[_]: Temporal, A, B] private (
       kpMaxTotalSem,
       kpVar,
       kpMetrics,
-      Duration.Inf
+      Duration.Inf,
+      _.attempt.void
     )
   }
 
