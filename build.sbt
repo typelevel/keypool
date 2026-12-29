@@ -92,7 +92,7 @@ lazy val docs = project
   .enablePlugins(TypelevelSitePlugin)
 
 val catsV = "2.13.0"
-val catsEffectV = "3.7.1"
+val catsEffectV = "3.7.2"
 
 val otel4sV = "1.2.0"
 val otel4sSdkV = "0.19.5"
