@@ -43,11 +43,13 @@ class RequestSemaphoreSpec extends CatsEffectSuite {
   }
 
   test("block if no permits are available") {
-    val time = for {
-      sem <- RequestSemaphore[IO](Fifo, 1)
-      _ <- sem.permit.surround(IO.sleep(3.second)).start *> IO.sleep(10.milli)
-      t <- sem.permit.surround(IO.unit).timed
-    } yield t
+    val time = TestControl.executeEmbed {
+      for {
+        sem <- RequestSemaphore[IO](Fifo, 1)
+        _ <- sem.permit.surround(IO.sleep(3.second)).start *> IO.sleep(10.milli)
+        t <- sem.permit.surround(IO.unit).timed
+      } yield t
+    }
     assertIOBoolean(time.map { case (t, _) => t > 2.seconds })
   }
 
@@ -61,29 +63,33 @@ class RequestSemaphoreSpec extends CatsEffectSuite {
   }
 
   test("release the permit if action cancelled") {
-    val b = for {
-      sem <- RequestSemaphore[IO](Fifo, 1)
-      fiber <- sem.permit.surround(IO.never).start
-      _ <- IO.sleep(10.milli)
-      _ <- fiber.cancel
-      b <- sem.permit.surround(IO.pure(true))
-    } yield b
+    val b = TestControl.executeEmbed {
+      for {
+        sem <- RequestSemaphore[IO](Fifo, 1)
+        fiber <- sem.permit.surround(IO.never).start
+        _ <- IO.sleep(10.milli)
+        _ <- fiber.cancel
+        b <- sem.permit.surround(IO.pure(true))
+      } yield b
+    }
     assertIOBoolean(b)
   }
 
   test("cancel an action while waiting for permit") {
-    val r = for {
-      sem <- RequestSemaphore[IO](Fifo, 1)
-      ref <- IO.ref(0)
-      f1 <- sem.permit.surround(IO.never).start
-      _ <- IO.sleep(10.milli)
-      f2 <- sem.permit.surround(ref.update(_ + 1)).start
-      _ <- IO.sleep(10.milli)
-      _ <- f2.cancel // cancel before acquiring
-      _ <- f1.cancel
-      _ <- sem.permit.surround(IO.unit)
-      r <- ref.get
-    } yield r
+    val r = TestControl.executeEmbed {
+      for {
+        sem <- RequestSemaphore[IO](Fifo, 1)
+        ref <- IO.ref(0)
+        f1 <- sem.permit.surround(IO.never).start
+        _ <- IO.sleep(10.milli)
+        f2 <- sem.permit.surround(ref.update(_ + 1)).start
+        _ <- IO.sleep(10.milli)
+        _ <- f2.cancel // cancel before acquiring
+        _ <- f1.cancel
+        _ <- sem.permit.surround(IO.unit)
+        r <- ref.get
+      } yield r
+    }
     assertIO(r, 0)
   }
 
