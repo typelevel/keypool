@@ -124,6 +124,19 @@ class PoolMetricsSpec extends CatsEffectSuite {
 
   }
 
+  test("Expired returns record lifetime expiry without incrementing idle count") {
+    poolTest(_.withMaxLifetime(1.second)) { (sdk, pool) =>
+      for {
+        _ <- pool.take.surround(IO.sleep(1.second))
+        afterUse <- sdk.collectMetrics
+      } yield assertMetrics(
+        afterUse,
+        resourceCount("used" -> 0L),
+        destroyedMetric("lifetime_expired", 1L)
+      )
+    }
+  }
+
   test("Resource count remains accurate when an idle resource is reused") {
     poolTest(_.withMaxIdle(1)) { (sdk, pool) =>
       for {

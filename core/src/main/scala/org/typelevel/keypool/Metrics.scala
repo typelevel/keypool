@@ -57,6 +57,7 @@ object Metrics {
 
   object DestructionReason {
     case object IdleTimeout extends DestructionReason
+    case object LifetimeExpired extends DestructionReason
     case object MaxIdle extends DestructionReason
     case object MaxPerKey extends DestructionReason
     case object NotReusable extends DestructionReason
